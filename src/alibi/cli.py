@@ -6,11 +6,7 @@ import argparse
 import sys
 from pathlib import Path
 
-from . import collect, snapshot
-from .ignore import IgnoreError, IgnoreList
-from .index import build as build_index
-from .rules import RulesError, RuleSet
-from .views import ViewMap, ViewsError
+from . import snapshot
 
 # The report modules are imported where a format is chosen, not here. Only
 # one of the three ever runs, `sarif` pulls importlib.metadata behind it, and
@@ -128,6 +124,14 @@ def main(argv: list[str] | None = None) -> int:
                          metavar="PATH", help="a snapshot database")
 
     args = parser.parse_args(argv)
+
+    # Help and version exit in parse_args. Loading rules or views before
+    # then also loads the index and YAML for a command that reads neither.
+    from . import collect
+    from .ignore import IgnoreError
+    from .rules import RulesError
+    from .views import ViewsError
+
     if passthrough:
         if args.command != "scan":
             print(f"alibi: arguments after -- are for noir, and "
@@ -166,6 +170,12 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def _scan(args) -> int:
+    from . import collect
+    from .ignore import IgnoreList
+    from .index import build as build_index
+    from .rules import RulesError, RuleSet
+    from .views import ViewMap
+
     # Before noir runs, for the same reason the ignore list is checked here:
     # only one of the three report modules is ever used, and `sarif` drags
     # importlib.metadata in behind it -- but resolving it after the scan
@@ -251,6 +261,7 @@ def _history(args) -> int:
     # The ruleset is loaded for its severity ladder alone: a snapshot records
     # the severity a finding was reported at, not where that rung sits.
     from .report import history as history_report
+    from .rules import RuleSet
 
     severities = RuleSet.load().severities
     history_report.render(snapshot.history(args.path), severities)
@@ -265,6 +276,9 @@ def _doctor(args) -> int:
     after this file was last touched. Noir reports a `language` for the former
     and not the latter, so the drift is exactly detectable.
     """
+    from . import collect
+    from .views import ViewMap
+
     view_map = ViewMap.load(args.views)
     noir_bin = collect.find_noir(args.noir_bin)
     found = collect.require_version(noir_bin)

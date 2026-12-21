@@ -41,9 +41,11 @@ from dataclasses import dataclass
 from dataclasses import field as dataclass_field
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-from .index import Index
-from .rules import Finding
+if TYPE_CHECKING:
+    from .index import Index
+    from .rules import Finding
 
 # Alongside the caches other tools drop in the directory they were run from --
 # `.pytest_cache`, `.ruff_cache`. A scan history belongs to one project rather
