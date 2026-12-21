@@ -1,4 +1,5 @@
 import sqlite3
+from dataclasses import replace
 
 import pytest
 
@@ -556,3 +557,98 @@ def test_history_of_an_empty_file_leaves_it_empty(tmp_path):
     with pytest.raises(snapshot.SnapshotError, match="no scans"):
         snapshot.history(empty)
     assert empty.stat().st_size == 0
+
+
+@pytest.fixture
+def single_finding(view_map, endpoint):
+    index, findings, ran = _evaluate([
+        endpoint("/item", "GET", "python_flask"),
+        endpoint("/anchor", "GET", "python_flask"),
+        endpoint("/anchor", "GET", "oas3"),
+    ], view_map)
+    finding, = findings
+    return index, finding, ran
+
+
+def test_record_keeps_first_severity_and_distinct_rules(db, single_finding):
+    index, finding, _ = single_finding
+    first = replace(finding, severity="high")
+    later = replace(first, severity="low")
+    other = replace(later, rule_id="OTHER")
+    snapshot.record(db, index, iter([first, later, other]), [],
+                    [first.rule_id, "OTHER", first.rule_id])
+
+    with snapshot._open(db) as conn:
+        assert dict(conn.execute("SELECT rule_id, severity FROM finding")) == {
+            first.rule_id: "high", "OTHER": "low",
+        }
+        assert conn.execute("SELECT count(*) FROM ran_rule").fetchone() == (2,)
+
+
+def test_record_stops_consuming_rows_on_error_and_rolls_back(db, single_finding):
+    index, finding, ran = single_finding
+    snapshot.record(db, index, [finding], [], ran, when=DAY1)
+
+    def broken_rows():
+        yield finding
+        yield replace(finding, rule_id="INVALID", severity=None)
+        pytest.fail("record buffered the remaining findings before writing")
+
+    with pytest.raises(snapshot.SnapshotError, match="NOT NULL"):
+        snapshot.record(db, index, broken_rows(), [], ran, when=DAY2)
+    history = snapshot.history(db)
+    assert history.scans == 1
+    assert history.current_at == DAY1
+
+
+def test_timeline_uses_record_order_across_views_and_gaps(db, record, endpoint):
+    record([endpoint("/item", "GET", "oas3")], DAY3)
+    record([endpoint("/elsewhere", "GET", "oas3")], DAY2)
+    record([endpoint("/item", "GET", "oas3"),
+            endpoint("/item", "GET", "python_flask")], DAY1)
+
+    assert snapshot.timeline(db, "GET", "/item") == snapshot.Timeline(
+        first_seen={"code": DAY1, "doc": DAY3}, last_seen=DAY1,
+    )
+    assert snapshot.timeline(db, "POST", "/item") == snapshot.Timeline({}, None)
+
+
+def test_timeline_does_not_rescan_history_for_every_sighting(db):
+    # Count SQLite VM work instead of wall time. With four times as many
+    # scans the old per-row minimum took about sixteen times the work.
+    def steps(conn):
+        ticks = 0
+
+        def tick():
+            nonlocal ticks
+            ticks += 1
+
+        conn.set_progress_handler(tick, 100)
+        try:
+            snapshot._timeline(conn, "GET", "/item")
+        finally:
+            conn.set_progress_handler(None, 0)
+        return ticks
+
+    with snapshot._open(db) as conn:
+        for scan_id in range(1, 129):
+            conn.execute("INSERT INTO scan (id, at, sources) VALUES (?, ?, '[]')",
+                         (scan_id, DAY1))
+            conn.executemany("INSERT INTO sighting VALUES (?, 'GET', '/item', ?)",
+                             [(scan_id, "code"), (scan_id, "doc")])
+            if scan_id == 32:
+                small = steps(conn)
+        assert steps(conn) < 8 * small
+
+
+@pytest.mark.parametrize("previous_rules, expected", [(None, True), ([], False)])
+def test_unknown_rule_history_is_distinct_from_an_empty_set(
+    db, single_finding, previous_rules, expected
+):
+    index, finding, ran = single_finding
+    snapshot.record(db, index, [], [], previous_rules, when=DAY1)
+    snapshot.record(db, index, [finding], [], ran, when=DAY2)
+
+    history = snapshot.history(db)
+    assert bool(history.new) is expected
+    assert history.started == ([] if expected else sorted(ran))

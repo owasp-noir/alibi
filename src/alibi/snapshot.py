@@ -35,15 +35,17 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from dataclasses import field as dataclass_field
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-from .index import Index
-from .rules import Finding
+if TYPE_CHECKING:
+    from .index import Index
+    from .rules import Finding
 
 # Alongside the caches other tools drop in the directory they were run from --
 # `.pytest_cache`, `.ruff_cache`. A scan history belongs to one project rather
@@ -165,7 +167,7 @@ class History:
         return bool(self.sources_then or self.sources_now)
 
 
-def record(db_path: Path | str, index: Index, findings: list[Finding],
+def record(db_path: Path | str, index: Index, findings: Iterable[Finding],
            sources: list[str], ran: list[str] | None = None,
            when: str | None = None) -> int:
     """Write one scan and return its id.
@@ -192,33 +194,28 @@ def record(db_path: Path | str, index: Index, findings: list[Finding],
         )
         scan_id = int(cursor.lastrowid)
 
-        # Sets, because the history is keyed on method and path while the
-        # index is keyed on protocol too: an HTTP `GET /socket` and a
-        # WebSocket one are two entries and one row here, and the duplicate
-        # failed the primary key -- reported as an unreadable database, with
-        # the scan unrecorded.
+        # Protocol is part of the in-memory key but absent from history.
+        # Stream rows and let the primary keys collapse duplicates. Target
+        # just those keys so a malformed row still rolls back the whole scan.
         conn.executemany(
-            "INSERT INTO sighting (scan_id, method, path, view) VALUES (?, ?, ?, ?)",
-            sorted({
-                (scan_id, entry.key.method, entry.key.path, view)
-                for entry in index.entries.values()
-                for view in entry.views
-            }),
+            "INSERT INTO sighting (scan_id, method, path, view) VALUES (?, ?, ?, ?) "
+            "ON CONFLICT (scan_id, method, path, view) DO NOTHING",
+            ((scan_id, entry.key.method, entry.key.path, view)
+             for entry in index.entries.values() for view in entry.views),
         )
         conn.executemany(
-            "INSERT INTO ran_rule (scan_id, rule_id) VALUES (?, ?)",
-            [(scan_id, rule_id) for rule_id in sorted(set(ran or []))],
+            "INSERT INTO ran_rule (scan_id, rule_id) VALUES (?, ?) "
+            "ON CONFLICT (scan_id, rule_id) DO NOTHING",
+            ((scan_id, rule_id) for rule_id in ran or ()),
         )
-        # The same collapse for a rule a custom ruleset runs on more than
-        # one protocol. Findings arrive worst first, so the first is kept.
-        recorded: dict[tuple, str] = {}
-        for f in findings:
-            recorded.setdefault((scan_id, f.rule_id, f.key.method, f.key.path),
-                                f.severity)
+        # Keep the first severity when a rule spans protocols. Findings
+        # arrive worst first.
         conn.executemany(
             "INSERT INTO finding (scan_id, rule_id, method, path, severity) "
-            "VALUES (?, ?, ?, ?, ?)",
-            [(*identity, severity) for identity, severity in recorded.items()],
+            "VALUES (?, ?, ?, ?, ?) "
+            "ON CONFLICT (scan_id, rule_id, method, path) DO NOTHING",
+            ((scan_id, f.rule_id, f.key.method, f.key.path, f.severity)
+             for f in findings),
         )
 
     return scan_id
@@ -229,13 +226,13 @@ def history(db_path: Path | str) -> History:
     path = _existing(db_path)
     with _open(path) as conn:
         scans = conn.execute(
-            "SELECT id, at, sources FROM scan ORDER BY id DESC LIMIT 2"
+            "SELECT id, at, sources, rules_recorded FROM scan ORDER BY id DESC LIMIT 2"
         ).fetchall()
         if not scans:
             raise SnapshotError(f"{path} holds no scans yet.")
 
         total = int(conn.execute("SELECT count(*) FROM scan").fetchone()[0])
-        current_id, current_at, current_sources = scans[0]
+        current_id, current_at, current_sources, current_known = scans[0]
 
         # One scan is a baseline, not a comparison. Reporting all of its
         # findings as "new" would be the same overclaim the rules refuse to
@@ -245,7 +242,7 @@ def history(db_path: Path | str) -> History:
                            previous_at=None, new=[], resolved=[],
                            current_scan=total)
 
-        previous_id, previous_at, previous_sources = scans[1]
+        previous_id, previous_at, previous_sources, previous_known = scans[1]
 
         # Every rule can run in both scans and the comparison still be
         # meaningless, if the two scans were not of the same thing. One
@@ -259,12 +256,13 @@ def history(db_path: Path | str) -> History:
         # A rule that ran before and not now compared nothing this time, so
         # its findings did not disappear -- nobody looked. Reporting them as
         # resolved would turn a forgotten `--` argument into a progress report.
-        now_ran = _ran(conn, current_id)
-        then_ran = _ran(conn, previous_id)
-        known = now_ran is not None and then_ran is not None
-        comparable = (now_ran & then_ran) if known else None
-        stopped = sorted(then_ran - now_ran) if known else []
-        started = sorted(now_ran - then_ran) if known else []
+        known = bool(current_known and previous_known)
+        stopped, started = [], []
+        if known:
+            now_ran = _ran(conn, current_id)
+            then_ran = _ran(conn, previous_id)
+            stopped = sorted(then_ran - now_ran)
+            started = sorted(now_ran - then_ran)
 
         return History(
             path=path,
@@ -273,8 +271,8 @@ def history(db_path: Path | str) -> History:
             previous_at=previous_at,
             current_scan=total,
             previous_scan=total - 1,
-            new=_difference(conn, current_id, previous_id, comparable),
-            resolved=_difference(conn, previous_id, current_id, comparable),
+            new=_difference(conn, current_id, previous_id, known),
+            resolved=_difference(conn, previous_id, current_id, known),
             not_compared=stopped,
             started=started,
             sources_then=then if moved else [],
@@ -292,28 +290,10 @@ def _sources(recorded: str) -> list[str]:
     return [str(item) for item in found] if isinstance(found, list) else []
 
 
-def _ran(conn, scan_id: int) -> set[str] | None:
-    """Which rules evaluated in that scan, or None when it was not recorded.
-
-    Guessing is worse than not knowing. The rules that produced findings look
-    like a reasonable substitute and are not one -- a rule that ran and found
-    nothing is indistinguishable from a rule that never ran, which is the exact
-    confusion this table exists to end. So an unrecorded scan disables the
-    check rather than driving it from an inference.
-
-    The flag on the scan row carries that distinction, because an empty set of
-    rules is itself a real answer: a scan where nothing had the views it needed
-    ran no rules at all, and must not read as one that forgot to say.
-    """
-    recorded = conn.execute(
-        "SELECT rules_recorded FROM scan WHERE id = ?", (scan_id,)
-    ).fetchone()
-    if not recorded or not recorded[0]:
-        return None
-
+def _ran(conn: sqlite3.Connection, scan_id: int) -> set[str]:
     rows = conn.execute(
         "SELECT rule_id FROM ran_rule WHERE scan_id = ?", (scan_id,)
-    ).fetchall()
+    )
     return {row[0] for row in rows}
 
 
@@ -324,31 +304,35 @@ def timeline(db_path: Path | str, method: str, path: str) -> Timeline:
 
 
 def _difference(conn: sqlite3.Connection, present: int, absent: int,
-                comparable: set[str] | None = None) -> list[Change]:
+                rules_known: bool) -> list[Change]:
     """Findings recorded in one scan and not in the other.
 
-    `comparable` restricts the answer to rules that evaluated in both scans.
-    Everything else was not looked for, and a finding nobody looked for has
-    neither appeared nor gone away.
+    When both scans recorded their rules, filter to the intersection before
+    looking up dates. A rule that just stopped can exclude thousands of rows.
     """
     rows = conn.execute(
         """
-        SELECT f.rule_id, f.method, f.path, f.severity
+        SELECT f.rule_id, f.method, f.path, f.severity, reported.at
           FROM finding f
-         WHERE f.scan_id = ?
+          JOIN scan reported ON reported.id = (
+               SELECT min(seen.scan_id) FROM finding seen
+                WHERE seen.rule_id = f.rule_id
+                  AND seen.method = f.method AND seen.path = f.path)
+         WHERE f.scan_id = :present
            AND NOT EXISTS (
                SELECT 1 FROM finding other
-                WHERE other.scan_id = ?
+                WHERE other.scan_id = :absent
                   AND other.rule_id = f.rule_id
                   AND other.method  = f.method
                   AND other.path    = f.path)
+           AND (:unrestricted OR f.rule_id IN (
+               SELECT rule_id FROM ran_rule WHERE scan_id = :present
+               INTERSECT
+               SELECT rule_id FROM ran_rule WHERE scan_id = :absent))
          ORDER BY f.path, f.method, f.rule_id
         """,
-        (present, absent),
-    ).fetchall()
-
-    if comparable is not None:
-        rows = [row for row in rows if row[0] in comparable]
+        {"present": present, "absent": absent, "unrestricted": not rules_known},
+    )
 
     return [
         Change(
@@ -356,56 +340,38 @@ def _difference(conn: sqlite3.Connection, present: int, absent: int,
             method=method,
             path=path,
             severity=severity,
-            first_reported=_first_reported(conn, rule_id, method, path),
+            first_reported=first_reported,
             timeline=_timeline(conn, method, path),
         )
-        for rule_id, method, path, severity in rows
+        for rule_id, method, path, severity, first_reported in rows
     ]
 
 
-def _first_reported(conn: sqlite3.Connection, rule_id: str, method: str,
-                    path: str) -> str:
-    row = conn.execute(
-        """
-        SELECT s.at
-          FROM finding f JOIN scan s ON s.id = f.scan_id
-         WHERE f.rule_id = ? AND f.method = ? AND f.path = ?
-         ORDER BY f.scan_id
-         LIMIT 1
-        """,
-        (rule_id, method, path),
-    ).fetchone()
-    return row[0]
-
-
 def _timeline(conn: sqlite3.Connection, method: str, path: str) -> Timeline:
-    first = conn.execute(
+    # Compute both bounds in one pass. A correlated minimum for each
+    # sighting rereads the same endpoint's entire history once per row.
+    rows = conn.execute(
         """
-        SELECT sg.view, s.at
-          FROM sighting sg JOIN scan s ON s.id = sg.scan_id
-         WHERE sg.method = ? AND sg.path = ?
-           AND sg.scan_id = (SELECT min(earlier.scan_id)
-                               FROM sighting earlier
-                              WHERE earlier.method = sg.method
-                                AND earlier.path   = sg.path
-                                AND earlier.view   = sg.view)
-         ORDER BY sg.view
+        SELECT bounds.view, first.at, last.id, last.at
+          FROM (
+              SELECT view, min(scan_id) AS first_id, max(scan_id) AS last_id
+                FROM sighting
+               WHERE method = ? AND path = ?
+               GROUP BY view
+          ) bounds
+          JOIN scan first ON first.id = bounds.first_id
+          JOIN scan last ON last.id = bounds.last_id
+         ORDER BY bounds.view
         """,
         (method, path),
-    ).fetchall()
-
-    last = conn.execute(
-        """
-        SELECT s.at
-          FROM sighting sg JOIN scan s ON s.id = sg.scan_id
-         WHERE sg.method = ? AND sg.path = ?
-         ORDER BY sg.scan_id DESC
-         LIMIT 1
-        """,
-        (method, path),
-    ).fetchone()
-
-    return Timeline(first_seen=dict(first), last_seen=last[0] if last else None)
+    )
+    first_seen = {}
+    last_id = last_seen = None
+    for view, first, scan_id, at in rows:
+        first_seen[view] = first
+        if last_id is None or scan_id > last_id:
+            last_id, last_seen = scan_id, at
+    return Timeline(first_seen=first_seen, last_seen=last_seen)
 
 
 def _existing(db_path: Path | str) -> Path:
