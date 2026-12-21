@@ -35,7 +35,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from dataclasses import field as dataclass_field
@@ -167,7 +167,7 @@ class History:
         return bool(self.sources_then or self.sources_now)
 
 
-def record(db_path: Path | str, index: Index, findings: list[Finding],
+def record(db_path: Path | str, index: Index, findings: Iterable[Finding],
            sources: list[str], ran: list[str] | None = None,
            when: str | None = None) -> int:
     """Write one scan and return its id.
@@ -194,33 +194,28 @@ def record(db_path: Path | str, index: Index, findings: list[Finding],
         )
         scan_id = int(cursor.lastrowid)
 
-        # Sets, because the history is keyed on method and path while the
-        # index is keyed on protocol too: an HTTP `GET /socket` and a
-        # WebSocket one are two entries and one row here, and the duplicate
-        # failed the primary key -- reported as an unreadable database, with
-        # the scan unrecorded.
+        # Protocol is part of the in-memory key but absent from history.
+        # Stream rows and let the primary keys collapse duplicates. Target
+        # just those keys so a malformed row still rolls back the whole scan.
         conn.executemany(
-            "INSERT INTO sighting (scan_id, method, path, view) VALUES (?, ?, ?, ?)",
-            sorted({
-                (scan_id, entry.key.method, entry.key.path, view)
-                for entry in index.entries.values()
-                for view in entry.views
-            }),
+            "INSERT INTO sighting (scan_id, method, path, view) VALUES (?, ?, ?, ?) "
+            "ON CONFLICT (scan_id, method, path, view) DO NOTHING",
+            ((scan_id, entry.key.method, entry.key.path, view)
+             for entry in index.entries.values() for view in entry.views),
         )
         conn.executemany(
-            "INSERT INTO ran_rule (scan_id, rule_id) VALUES (?, ?)",
-            [(scan_id, rule_id) for rule_id in sorted(set(ran or []))],
+            "INSERT INTO ran_rule (scan_id, rule_id) VALUES (?, ?) "
+            "ON CONFLICT (scan_id, rule_id) DO NOTHING",
+            ((scan_id, rule_id) for rule_id in ran or ()),
         )
-        # The same collapse for a rule a custom ruleset runs on more than
-        # one protocol. Findings arrive worst first, so the first is kept.
-        recorded: dict[tuple, str] = {}
-        for f in findings:
-            recorded.setdefault((scan_id, f.rule_id, f.key.method, f.key.path),
-                                f.severity)
+        # Keep the first severity when a rule spans protocols. Findings
+        # arrive worst first.
         conn.executemany(
             "INSERT INTO finding (scan_id, rule_id, method, path, severity) "
-            "VALUES (?, ?, ?, ?, ?)",
-            [(*identity, severity) for identity, severity in recorded.items()],
+            "VALUES (?, ?, ?, ?, ?) "
+            "ON CONFLICT (scan_id, rule_id, method, path) DO NOTHING",
+            ((scan_id, f.rule_id, f.key.method, f.key.path, f.severity)
+             for f in findings),
         )
 
     return scan_id

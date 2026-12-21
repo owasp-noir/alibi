@@ -1,4 +1,5 @@
 import sqlite3
+from dataclasses import replace
 
 import pytest
 
@@ -556,3 +557,45 @@ def test_history_of_an_empty_file_leaves_it_empty(tmp_path):
     with pytest.raises(snapshot.SnapshotError, match="no scans"):
         snapshot.history(empty)
     assert empty.stat().st_size == 0
+
+
+@pytest.fixture
+def single_finding(view_map, endpoint):
+    index, findings, ran = _evaluate([
+        endpoint("/item", "GET", "python_flask"),
+        endpoint("/anchor", "GET", "python_flask"),
+        endpoint("/anchor", "GET", "oas3"),
+    ], view_map)
+    finding, = findings
+    return index, finding, ran
+
+
+def test_record_keeps_first_severity_and_distinct_rules(db, single_finding):
+    index, finding, _ = single_finding
+    first = replace(finding, severity="high")
+    later = replace(first, severity="low")
+    other = replace(later, rule_id="OTHER")
+    snapshot.record(db, index, iter([first, later, other]), [],
+                    [first.rule_id, "OTHER", first.rule_id])
+
+    with snapshot._open(db) as conn:
+        assert dict(conn.execute("SELECT rule_id, severity FROM finding")) == {
+            first.rule_id: "high", "OTHER": "low",
+        }
+        assert conn.execute("SELECT count(*) FROM ran_rule").fetchone() == (2,)
+
+
+def test_record_stops_consuming_rows_on_error_and_rolls_back(db, single_finding):
+    index, finding, ran = single_finding
+    snapshot.record(db, index, [finding], [], ran, when=DAY1)
+
+    def broken_rows():
+        yield finding
+        yield replace(finding, rule_id="INVALID", severity=None)
+        pytest.fail("record buffered the remaining findings before writing")
+
+    with pytest.raises(snapshot.SnapshotError, match="NOT NULL"):
+        snapshot.record(db, index, broken_rows(), [], ran, when=DAY2)
+    history = snapshot.history(db)
+    assert history.scans == 1
+    assert history.current_at == DAY1
