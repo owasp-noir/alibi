@@ -1,4 +1,5 @@
 import sqlite3
+from contextlib import closing
 from dataclasses import replace
 
 import pytest
@@ -630,7 +631,7 @@ def test_timeline_does_not_rescan_history_for_every_sighting(db):
             conn.set_progress_handler(None, 0)
         return ticks
 
-    with snapshot._open(db) as conn:
+    with snapshot._open(db, write=True) as conn:
         for scan_id in range(1, 129):
             conn.execute("INSERT INTO scan (id, at, sources) VALUES (?, ?, '[]')",
                          (scan_id, DAY1))
@@ -652,3 +653,97 @@ def test_unknown_rule_history_is_distinct_from_an_empty_set(
     history = snapshot.history(db)
     assert bool(history.new) is expected
     assert history.started == ([] if expected else sorted(ran))
+
+
+@pytest.mark.parametrize("schema", [
+    "PRAGMA user_version = 7",
+    "CREATE VIEW summary AS SELECT 1",
+    "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);"
+    "INSERT INTO meta VALUES ('schema_version', '2')",
+])
+@pytest.mark.parametrize("action", ["history", "timeline", "record"])
+def test_foreign_databases_are_never_initialized(db, view_map, schema, action):
+    # An unrelated app can also have a schema_version of 2. Read and write
+    # attempts used to add all of alibi's tables to these databases.
+    with closing(sqlite3.connect(db)) as conn:
+        conn.executescript(schema)
+    before = db.read_bytes()
+
+    with pytest.raises(snapshot.SnapshotError, match="not an alibi snapshot"):
+        if action == "history":
+            snapshot.history(db)
+        elif action == "timeline":
+            snapshot.timeline(db, "GET", "/item")
+        else:
+            snapshot.record(db, build([], view_map), [], [])
+    assert db.read_bytes() == before
+
+
+def test_read_does_not_rebuild_indexes(tmp_path, single_finding):
+    db = tmp_path / "100% #1 이력.db"
+    index, finding, ran = single_finding
+    snapshot.record(db, index, [finding], [], ran, when=DAY1)
+    with closing(sqlite3.connect(db)) as conn:
+        conn.execute("DROP INDEX sighting_endpoint")
+    before = db.read_bytes()
+    assert snapshot.history(db).current_at == DAY1
+    assert snapshot.timeline(db, "GET", "/item").last_seen == DAY1
+    assert db.read_bytes() == before
+
+
+def test_failed_first_record_leaves_no_partial_schema(db, single_finding):
+    index, finding, ran = single_finding
+    with pytest.raises(snapshot.SnapshotError, match="NOT NULL"):
+        snapshot.record(db, index, [replace(finding, severity=None)], [], ran)
+    with closing(sqlite3.connect(db)) as conn:
+        assert conn.execute("SELECT name FROM sqlite_master").fetchall() == []
+    assert snapshot.record(db, index, [finding], [], ran) == 1
+
+
+def test_history_reads_one_committed_state_during_an_append(db, single_finding, monkeypatch):
+    index, finding, ran = single_finding
+    snapshot.record(db, index, [finding], [], ran, when=DAY1)
+    snapshot.record(db, index, [], [], ran, when=DAY2)
+    connect = sqlite3.connect
+
+    def append_before_count(sql):
+        if "count(*) FROM scan" in sql:
+            with writer:
+                writer.execute("INSERT INTO scan (at, sources) VALUES (?, '[]')", (DAY3,))
+
+    def reader(*args, **kwargs):
+        conn = connect(*args, **kwargs)
+        conn.set_trace_callback(append_before_count)
+        return conn
+
+    with closing(connect(db)) as writer:
+        writer.execute("PRAGMA journal_mode = WAL")
+        with monkeypatch.context() as patch:
+            patch.setattr(sqlite3, "connect", reader)
+            result = snapshot.history(db)
+        assert snapshot.history(db).scans == 3
+        assert (result.current_scan, result.current_at) == (2, DAY2)
+        assert (result.previous_scan, result.previous_at) == (1, DAY1)
+
+
+def test_read_does_not_recreate_a_file_removed_after_stat(db, single_finding, monkeypatch):
+    index, finding, ran = single_finding
+    snapshot.record(db, index, [finding], [], ran)
+    connect = sqlite3.connect
+
+    def after_removal(*args, **kwargs):
+        db.unlink()
+        return connect(*args, **kwargs)
+
+    monkeypatch.setattr(sqlite3, "connect", after_removal)
+    with pytest.raises(snapshot.SnapshotError, match="cannot open"):
+        snapshot.history(db)
+    assert not db.exists()
+
+
+def test_history_distinguishes_a_non_directory_from_a_missing_file(tmp_path, capsys):
+    # A path component that is a file makes stat raise NotADirectoryError.
+    file = tmp_path / "file"
+    file.touch()
+    assert cli.main(["history", str(file / "history.db")]) == cli.EXIT_ERROR
+    assert "cannot open" in capsys.readouterr().err

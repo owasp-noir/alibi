@@ -41,6 +41,7 @@ from dataclasses import dataclass
 from dataclasses import field as dataclass_field
 from datetime import UTC, datetime
 from pathlib import Path
+from stat import S_ISREG
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -60,56 +61,57 @@ DEFAULT_PATH = Path(".alibi/snapshots.db")
 # a single transaction -- there are no steps yet, so there is no list yet.
 SCHEMA_VERSION = 2
 
-# The version marker is created and read before anything else is touched, so a
-# database this alibi cannot read is not written to on the way to refusing it.
-_META_SCHEMA = """
-CREATE TABLE IF NOT EXISTS meta (
-    key   TEXT PRIMARY KEY,
-    value TEXT NOT NULL
-);
-"""
-
-_SCHEMA = """
-CREATE TABLE IF NOT EXISTS scan (
-    id      INTEGER PRIMARY KEY,
-    at      TEXT NOT NULL,
-    sources TEXT NOT NULL,
-    -- Whether this scan recorded which rules evaluated. An empty ran_rule set
-    -- is a real answer -- a scan where nothing had the views it needed -- and
-    -- has to be told apart from a scan that never recorded the question.
-    rules_recorded INTEGER NOT NULL DEFAULT 0
-);
-
-CREATE TABLE IF NOT EXISTS sighting (
-    scan_id INTEGER NOT NULL REFERENCES scan(id),
-    method  TEXT NOT NULL,
-    path    TEXT NOT NULL,
-    view    TEXT NOT NULL,
-    PRIMARY KEY (scan_id, method, path, view)
-);
-
--- Which rules actually ran. Without this, a scan that forgot to include the
--- contracts directory has no findings from SHADOW, and the next comparison
--- reads that as every shadow API having been fixed. The rules already refuse
--- to report a comparison that did not happen; history has to refuse it too.
-CREATE TABLE IF NOT EXISTS ran_rule (
-    scan_id INTEGER NOT NULL REFERENCES scan(id),
-    rule_id TEXT NOT NULL,
-    PRIMARY KEY (scan_id, rule_id)
-);
-
-CREATE TABLE IF NOT EXISTS finding (
-    scan_id  INTEGER NOT NULL REFERENCES scan(id),
-    rule_id  TEXT NOT NULL,
-    method   TEXT NOT NULL,
-    path     TEXT NOT NULL,
-    severity TEXT NOT NULL,
-    PRIMARY KEY (scan_id, rule_id, method, path)
-);
-
-CREATE INDEX IF NOT EXISTS sighting_endpoint ON sighting (method, path);
-CREATE INDEX IF NOT EXISTS finding_identity  ON finding (rule_id, method, path);
-"""
+# sqlite3.executescript commits a pending transaction. Execute each statement
+# separately so the schema and the first scan commit or roll back together.
+_SCHEMA = (
+    """
+    CREATE TABLE meta (
+        key   TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE scan (
+        id      INTEGER PRIMARY KEY,
+        at      TEXT NOT NULL,
+        sources TEXT NOT NULL,
+        -- Whether this scan recorded which rules evaluated. An empty ran_rule set
+        -- is a real answer -- a scan where nothing had the views it needed -- and
+        -- has to be told apart from a scan that never recorded the question.
+        rules_recorded INTEGER NOT NULL DEFAULT 0
+    )
+    """,
+    """
+    CREATE TABLE sighting (
+        scan_id INTEGER NOT NULL REFERENCES scan(id),
+        method  TEXT NOT NULL,
+        path    TEXT NOT NULL,
+        view    TEXT NOT NULL,
+        PRIMARY KEY (scan_id, method, path, view)
+    )
+    """,
+    # A rule that could not run must not appear to have resolved every
+    # finding it reported in the previous scan.
+    """
+    CREATE TABLE ran_rule (
+        scan_id INTEGER NOT NULL REFERENCES scan(id),
+        rule_id TEXT NOT NULL,
+        PRIMARY KEY (scan_id, rule_id)
+    )
+    """,
+    """
+    CREATE TABLE finding (
+        scan_id  INTEGER NOT NULL REFERENCES scan(id),
+        rule_id  TEXT NOT NULL,
+        method   TEXT NOT NULL,
+        path     TEXT NOT NULL,
+        severity TEXT NOT NULL,
+        PRIMARY KEY (scan_id, rule_id, method, path)
+    )
+    """,
+    "CREATE INDEX sighting_endpoint ON sighting (method, path)",
+    "CREATE INDEX finding_identity ON finding (rule_id, method, path)",
+)
 
 
 class SnapshotError(RuntimeError):
@@ -187,7 +189,7 @@ def record(db_path: Path | str, index: Index, findings: Iterable[Finding],
         raise SnapshotError(f"cannot create {path.parent}: "
                             f"{exc.strerror or exc}") from exc
 
-    with _open(path) as conn:
+    with _open(path, write=True) as conn:
         cursor = conn.execute(
             "INSERT INTO scan (at, sources, rules_recorded) VALUES (?, ?, ?)",
             (when or _now(), json.dumps(list(sources)), int(ran is not None)),
@@ -376,77 +378,79 @@ def _timeline(conn: sqlite3.Connection, method: str, path: str) -> Timeline:
 
 def _existing(db_path: Path | str) -> Path:
     path = Path(db_path)
-    if not path.exists():
+    try:
+        info = path.stat()
+    except FileNotFoundError as exc:
         raise SnapshotError(
             f"no snapshot database at {path}. Record one with "
             f"`alibi scan <source> --snapshot {path}`."
-        )
-    # Before `_open`, which lays the schema down: `alibi history` on a 0-byte
-    # file wrote 49 KB into it, and a read should not change what it reads.
-    if path.is_file() and path.stat().st_size == 0:
+        ) from exc
+    except OSError as exc:
+        raise SnapshotError(f"cannot open {path}: {exc}") from exc
+    if info.st_size == 0 and S_ISREG(info.st_mode):
         raise SnapshotError(f"{path} holds no scans yet.")
     return path
 
 
 @contextmanager
-def _open(path: Path) -> Iterator[sqlite3.Connection]:
-    """A connection that commits on the way out and closes either way.
-
-    `sqlite3.Connection` is its own context manager, but that one only ends the
-    transaction -- it leaves the connection open.
-    """
-    # Inside the handler: a directory, or a path nobody can write, fails
-    # here rather than on the first statement.
+def _open(path: Path, *, write: bool = False) -> Iterator[sqlite3.Connection]:
+    """Read one committed state, or atomically append one scan."""
     try:
-        conn = sqlite3.connect(path)
-    except sqlite3.DatabaseError as exc:
+        if write:
+            conn = sqlite3.connect(path)
+        else:
+            # Opening a reader must never create a file, even if the path
+            # disappears between stat and connect. Escape URI delimiters.
+            conn = sqlite3.connect(path.absolute().as_uri() + "?mode=ro", uri=True)
+    except (sqlite3.DatabaseError, OSError) as exc:
         raise SnapshotError(f"cannot open {path}: {exc}") from exc
     try:
         conn.execute("PRAGMA foreign_keys = ON")
-        # No marker is a new database only when nothing else is in it. A
-        # file holding some other program's tables is the wrong path, and
-        # `alibi history` aimed at one used to add six tables of its own --
-        # a `meta` table of its own included, since that name is common.
-        tables = {row[0] for row in conn.execute(
-            "SELECT name FROM sqlite_master WHERE type = 'table'")}
-        if tables and ("meta" not in tables or conn.execute(
-                "SELECT 1 FROM meta WHERE key = 'schema_version'").fetchone() is None):
-            raise SnapshotError(f"{path} is a database, but not an alibi "
-                                f"snapshot -- refusing to write to it.")
-        conn.executescript(_META_SCHEMA)
-        _check_version(conn, path)
-        conn.executescript(_SCHEMA)
         with conn:
+            # SELECT alone does not start a transaction in sqlite3. A writer
+            # could otherwise advance the scan count after we read the dates.
+            # Serialize first writers before deciding who creates the schema.
+            conn.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+            _prepare(conn, path, write)
             yield conn
-    except sqlite3.DatabaseError as exc:
-        # Almost always the wrong path: `alibi history` aimed at a report, a
-        # config file, or a directory. A stack trace would not say that.
+    except (sqlite3.DatabaseError, OSError) as exc:
         raise SnapshotError(f"{path} is not a readable alibi snapshot: {exc}") from exc
     finally:
         conn.close()
 
 
-def _check_version(conn: sqlite3.Connection, path: Path) -> None:
-    row = conn.execute(
-        "SELECT value FROM meta WHERE key = 'schema_version'"
-    ).fetchone()
-
-    if row is None:
+def _prepare(conn: sqlite3.Connection, path: Path, write: bool) -> None:
+    tables = {row[0] for row in conn.execute(
+        "SELECT name FROM sqlite_master WHERE type = 'table'")}
+    if write and not tables and (str(path) == ":memory:" or path.stat().st_size == 0):
+        for statement in _SCHEMA:
+            conn.execute(statement)
         conn.execute(
             "INSERT INTO meta (key, value) VALUES ('schema_version', ?)",
             (str(SCHEMA_VERSION),),
         )
-        conn.commit()
         return
+
+    # A generic meta table with a matching version is not enough to claim
+    # another application's database or fill in missing history with empty tables.
+    row = None
+    if "meta" in tables:
+        row = conn.execute(
+            "SELECT value FROM meta WHERE key = 'schema_version'"
+        ).fetchone()
+    if row is None:
+        raise SnapshotError(f"{path} is not an alibi snapshot.")
 
     found = row[0]
     if found != str(SCHEMA_VERSION):
         raise SnapshotError(
             f"{path} was written at schema version {found}, and this alibi "
-            f"speaks version {SCHEMA_VERSION}. A snapshot is a record of past "
-            f"scans, so it is refused rather than reinterpreted -- delete it "
-            f"to start a new history, or use the alibi that wrote it."
+            f"speaks version {SCHEMA_VERSION}. Use the alibi that wrote it "
+            f"or choose a different path for a new history."
         )
+
+    if not {"scan", "sighting", "ran_rule", "finding"} <= tables:
+        raise SnapshotError(f"{path} is incomplete or not an alibi snapshot.")
 
 
 def _now() -> str:
