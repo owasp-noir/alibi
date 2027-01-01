@@ -1,0 +1,94 @@
+# @group build
+# Install the project and its dev dependencies into .venv.
+setup [uv]:
+    uv sync --group dev
+
+# @group build
+# @alias b
+# Build the wheel and sdist into dist/.
+build [uv]: clean
+    uv build
+
+# Verify the installed wheel includes the YAML files shipped with the package.
+
+# @group build
+# Build, then assert the wheel is one people can actually use.
+build-check [python3]: build
+    python3 -m zipfile -l dist/*.whl | grep -q 'alibi/views.yml' && echo "ok  views.yml"
+    python3 -m zipfile -l dist/*.whl | grep -q 'alibi/rules.yml' && echo "ok  rules.yml"
+    rm -rf .build-check && python3 -m venv .build-check
+    .build-check/bin/pip install --quiet dist/*.whl
+    echo "ok  installs as $(.build-check/bin/alibi --version)"
+    rm -rf .build-check
+
+# @group build
+# Remove build artifacts and caches.
+clean:
+    rm -rf dist/ build/ .build-check/
+    rm -rf .pytest_cache/ .ruff_cache/
+    find . -name __pycache__ -type d -prune -exec rm -rf {} +
+
+# @group development
+# @alias t
+# Run the whole suite.
+test [uv]:
+    uv run pytest -q
+
+# @group development
+# Run a single file or node with ruto test-one -- TARGET.
+test-one [uv]:
+    uv run pytest -q "${1:?Usage: ruto test-one -- TARGET}"
+
+# @group development
+# Run the end-to-end tests, naming any that skipped.
+test-noir [uv]:
+    uv run pytest -q -rs tests/test_end_to_end.py
+
+# @group development
+# @alias c
+# Check lint without changing anything.
+check [uv]:
+    uv run ruff check .
+
+# @group development
+# @alias f
+# Auto-fix what ruff can fix.
+fix [uv]:
+    uv run ruff check --fix .
+
+# @group development
+# Lint, test and version-check -- what CI will say, before pushing.
+ci: check test version-check
+
+# @group development
+# @alias s
+# Check local paths with the working tree’s alibi. Pass -- PATH... to override the current directory.
+scan [uv]:
+    if [ "$#" -eq 0 ]; then set -- .; fi; uv run alibi scan "$@"
+
+# @group development
+# Report technologies the installed noir knows that views.yml does not place.
+doctor [uv]:
+    uv run alibi doctor
+
+# @group release
+# @alias vc
+# Check that every file carrying a version agrees with pyproject.toml.
+version-check [python3]:
+    python3 scripts/version.py check
+
+# @group release
+# @alias vu
+# Set the version and roll the changelog with ruto version-update -- X.Y.Z.
+version-update [python3]:
+    python3 scripts/version.py update "${1:?Usage: ruto version-update -- VERSION}"
+
+# Leave tagging and publishing to the maintainer.
+
+# @group release
+# Everything the tag will be judged on, in the order release.yml runs it.
+release-check: version-check check test build-check
+    echo
+    echo "Ready. To publish:"
+    echo "  git tag v$(python3 scripts/version.py check | head -1 | cut -d' ' -f2)"
+    echo "  git push origin --tags"
