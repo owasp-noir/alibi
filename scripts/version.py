@@ -11,8 +11,8 @@ someone writes a literal into it there are two answers to what version this is
 and no reason for them to agree.
 
 Usage:
-    python scripts/version.py check          # just version-check
-    python scripts/version.py update 0.2.0   # just version-update 0.2.0
+    python scripts/version.py check          # ruto version-check
+    python scripts/version.py update 0.2.0   # ruto version-update -- 0.2.0
 
 Exit codes: 0 consistent, 1 not.
 """
@@ -86,7 +86,7 @@ def check() -> int:
     bad = [label for label, _, ok in rows if not ok]
     if bad:
         print(f"Inconsistent in {len(bad)} place(s): {', '.join(bad)}")
-        print("Run `just version-update <VERSION>` to set them together.")
+        print("Run `ruto version-update -- <VERSION>` to set them together.")
         return 1
     print(f"Consistent. `git tag v{version}` publishes it.")
     return 0

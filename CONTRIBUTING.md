@@ -3,12 +3,12 @@
 ## Setting up
 
 ```console
-$ just setup      # uv sync --group dev
-$ just ci         # lint, test, version-check -- what CI will say
+$ ruto setup      # uv sync --group dev
+$ ruto ci         # lint, test, version-check -- what CI will say
 ```
 
-`just --list` has the rest. Everything it does is a plain `uv` command, so
-nothing here needs [just](https://github.com/casey/just) installed; it is a
+`ruto --list` has the rest. Everything it does is a plain `uv` command, so
+nothing here needs [Ruto](https://github.com/hahwul/ruto) installed; it is a
 shorter way to type what CI runs.
 
 [noir](https://github.com/owasp-noir/noir) 1.0.0 or newer on `PATH` is
@@ -18,7 +18,7 @@ the contract this tool is built on -- noir's JSON, its `list techs` catalog,
 its tagger output. `pytest -rs` names what skipped; if the noir tests are in
 that list, the suite has not tested the integration.
 
-`just test-noir` runs those six and names any that skipped. `just doctor`
+`ruto test-noir` runs those six and names any that skipped. `ruto doctor`
 reports technologies the installed noir knows that `views.yml` does not place.
 
 ## What a change has to carry
@@ -40,8 +40,8 @@ test, not to Python.
 ## Releasing
 
 ```console
-$ just version-update 0.2.0   # bumps pyproject.toml, rolls CHANGELOG.md
-$ just release-check          # version, lint, tests, and a wheel that runs
+$ ruto version-update -- 0.2.0   # bumps pyproject.toml, rolls CHANGELOG.md
+$ ruto release-check          # version, lint, tests, and a wheel that runs
 ```
 
 Write the release notes under the new changelog heading, merge to `main`, then
